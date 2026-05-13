@@ -1,0 +1,458 @@
+---
+
+## 1. Ma’lumotlar bazasi modellari (Mongoose)
+
+### `models/User.js`
+```javascript
+const mongoose = require('mongoose');
+const bcrypt = require('bcryptjs');
+
+const userSchema = new mongoose.Schema({
+  name: { type: String, required: true },
+  email: { type: String, unique: true, required: true },
+  password: { type: String, required: true },
+  role: {
+    type: String,
+    enum: ['student', 'teacher', 'admin'],
+    default: 'student'
+  },
+  faculty: { type: String },   // fakultet
+  department: { type: String } // kafedra
+}, { timestamps: true });
+
+userSchema.pre('save', async function(next) {
+  if (!this.isModified('password')) return next();
+  this.password = await bcrypt.hash(this.password, 10);
+  next();
+});
+
+userSchema.methods.comparePassword = async function(candidate) {
+  return bcrypt.compare(candidate, this.password);
+};
+
+module.exports = mongoose.model('User', userSchema);
+```
+
+### `models/Document.js`
+```javascript
+const mongoose = require('mongoose');
+
+const versionSchema = new mongoose.Schema({
+  filePath: { type: String, required: true },
+  originalName: String,
+  mimeType: String,
+  size: Number,
+  uploadedAt: { type: Date, default: Date.now },
+  uploadedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }
+});
+
+const documentSchema = new mongoose.Schema({
+  title: { type: String, required: true },
+  description: String,
+  faculty: { type: String, required: true },
+  department: { type: String, required: true },
+  year: { type: Number },
+  type: { type: String, enum: ['dissertation', 'article', 'report', 'other'], default: 'other' },
+  tags: [String],
+  currentVersion: { type: Number, default: 0 },
+  versions: [versionSchema],
+  owner: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+  isDeleted: { type: Boolean, default: false }
+}, { timestamps: true });
+
+module.exports = mongoose.model('Document', documentSchema);
+```
+
+---
+
+## 2. Autentifikatsiya va rollarni tekshirish
+
+### `middleware/auth.js`
+```javascript
+const jwt = require('jsonwebtoken');
+const User = require('../models/User');
+
+exports.protect = async (req, res, next) => {
+  let token;
+  if (req.headers.authorization?.startsWith('Bearer')) {
+    token = req.headers.authorization.split(' ')[1];
+  }
+  if (!token) return res.status(401).json({ message: 'Not authorized' });
+
+  try {
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    req.user = await User.findById(decoded.id).select('-password');
+    next();
+  } catch (err) {
+    res.status(401).json({ message: 'Token invalid' });
+  }
+};
+
+exports.authorize = (...roles) => (req, res, next) => {
+  if (!roles.includes(req.user.role)) {
+    return res.status(403).json({ message: 'Access denied' });
+  }
+  next();
+};
+```
+
+---
+
+## 3. Hujjat yo‘nalishlari (routes & controllers)
+
+### `routes/documents.js`
+```javascript
+const express = require('express');
+const router = express.Router();
+const multer = require('multer');
+const path = require('path');
+const Document = require('../models/Document');
+const { protect, authorize } = require('../middleware/auth');
+
+// Multer sozlamalari – fayllarni uploads/ papkasiga saqlash
+const storage = multer.diskStorage({
+  destination: (req, file, cb) => cb(null, 'uploads/'),
+  filename: (req, file, cb) => {
+    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
+    cb(null, uniqueSuffix + path.extname(file.originalname));
+  }
+});
+const upload = multer({
+  storage,
+  limits: { fileSize: 10 * 1024 * 1024 }, // 10MB
+  fileFilter: (req, file, cb) => {
+    const allowed = ['.pdf', '.doc', '.docx', '.xls', '.xlsx', '.png', '.jpg', '.jpeg'];
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (allowed.includes(ext)) cb(null, true);
+    else cb(new Error('Faqat PDF, Word, Excel yoki rasm fayllari ruxsat etilgan'), false);
+  }
+});
+
+// [POST] /api/documents – hujjat yaratish (faqat teacher va admin)
+router.post('/', protect, authorize('teacher', 'admin'), upload.single('file'), async (req, res) => {
+  try {
+    const { title, description, faculty, department, year, type, tags } = req.body;
+    const file = req.file;
+    if (!file) return res.status(400).json({ message: 'Fayl yuklanmadi' });
+
+    const doc = await Document.create({
+      title,
+      description,
+      faculty,
+      department,
+      year,
+      type,
+      tags: tags ? tags.split(',') : [],
+      owner: req.user._id,
+      versions: [{
+        filePath: file.path,
+        originalName: file.originalname,
+        mimeType: file.mimetype,
+        size: file.size,
+        uploadedBy: req.user._id
+      }],
+      currentVersion: 1
+    });
+    res.status(201).json(doc);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// [GET] /api/documents – hujjatlarni saralash va qidirish
+router.get('/', protect, async (req, res) => {
+  try {
+    const { faculty, department, year, type, search, page = 1, limit = 20 } = req.query;
+    const query = { isDeleted: false };
+
+    if (faculty) query.faculty = faculty;
+    if (department) query.department = department;
+    if (year) query.year = Number(year);
+    if (type) query.type = type;
+    if (search) {
+      query.$or = [
+        { title: { $regex: search, $options: 'i' } },
+        { description: { $regex: search, $options: 'i' } },
+        { tags: { $in: [search] } }
+      ];
+    }
+
+    const total = await Document.countDocuments(query);
+    const docs = await Document.find(query)
+      .populate('owner', 'name email')
+      .sort('-updatedAt')
+      .skip((page - 1) * limit)
+      .limit(Number(limit));
+
+    res.json({
+      data: docs,
+      total,
+      page: Number(page),
+      pages: Math.ceil(total / limit)
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// [POST] /api/documents/:id/versions – yangi versiya yuklash
+router.post('/:id/versions', protect, authorize('teacher', 'admin'), upload.single('file'), async (req, res) => {
+  try {
+    const doc = await Document.findById(req.params.id);
+    if (!doc) return res.status(404).json({ message: 'Hujjat topilmadi' });
+
+    const file = req.file;
+    if (!file) return res.status(400).json({ message: 'Fayl yuklanmadi' });
+
+    doc.versions.push({
+      filePath: file.path,
+      originalName: file.originalname,
+      mimeType: file.mimetype,
+      size: file.size,
+      uploadedBy: req.user._id
+    });
+    doc.currentVersion = doc.versions.length;
+    await doc.save();
+
+    res.json(doc);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// [GET] /api/documents/:id/download – hujjatni (eng so‘nggi versiyani) yuklab olish
+router.get('/:id/download', protect, async (req, res) => {
+  try {
+    const doc = await Document.findById(req.params.id);
+    if (!doc) return res.status(404).json({ message: 'Hujjat topilmadi' });
+
+    const versionIndex = req.query.version ? Number(req.query.version) - 1 : doc.versions.length - 1;
+    const version = doc.versions[versionIndex];
+    if (!version) return res.status(404).json({ message: 'Versiya topilmadi' });
+
+    res.download(version.filePath, version.originalName);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+module.exports = router;
+```
+
+### `routes/auth.js` (qisqacha)
+```javascript
+const express = require('express');
+const router = express.Router();
+const jwt = require('jsonwebtoken');
+const User = require('../models/User');
+
+router.post('/register', async (req, res) => {
+  try {
+    const { name, email, password, role, faculty, department } = req.body;
+    const user = await User.create({ name, email, password, role, faculty, department });
+    const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: '7d' });
+    res.status(201).json({ token, user: { id: user._id, name, email, role } });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+router.post('/login', async (req, res) => {
+  try {
+    const { email, password } = req.body;
+    const user = await User.findOne({ email });
+    if (!user || !(await user.comparePassword(password))) {
+      return res.status(401).json({ message: 'Email yoki parol xato' });
+    }
+    const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: '7d' });
+    res.json({ token, user: { id: user._id, name: user.name, email, role: user.role } });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+module.exports = router;
+```
+
+---
+
+## 4. React frontend – asosiy komponentlar (qisqa)
+
+### `src/components/DocumentUpload.js` (yuklash formasi)
+```jsx
+import React, { useState } from 'react';
+import axios from 'axios';
+
+const DocumentUpload = ({ token }) => {
+  const [file, setFile] = useState(null);
+  const [title, setTitle] = useState('');
+  const [faculty, setFaculty] = useState('');
+  const [department, setDepartment] = useState('');
+  const [year, setYear] = useState('');
+  const [type, setType] = useState('article');
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    const formData = new FormData();
+    formData.append('file', file);
+    formData.append('title', title);
+    formData.append('faculty', faculty);
+    formData.append('department', department);
+    formData.append('year', year);
+    formData.append('type', type);
+
+    try {
+      await axios.post('/api/documents', formData, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'multipart/form-data'
+        }
+      });
+      alert('Hujjat muvaffaqiyatli yuklandi');
+    } catch (err) {
+      alert('Xatolik: ' + err.response?.data?.message);
+    }
+  };
+
+  return (
+    <form onSubmit={handleSubmit}>
+      <input type="text" placeholder="Sarlavha" value={title} onChange={e => setTitle(e.target.value)} required />
+      <input type="text" placeholder="Fakultet" value={faculty} onChange={e => setFaculty(e.target.value)} required />
+      <input type="text" placeholder="Kafedra" value={department} onChange={e => setDepartment(e.target.value)} required />
+      <input type="number" placeholder="Yil" value={year} onChange={e => setYear(e.target.value)} />
+      <select value={type} onChange={e => setType(e.target.value)}>
+        <option value="article">Maqola</option>
+        <option value="dissertation">Dissertatsiya</option>
+        <option value="report">Hisobot</option>
+        <option value="other">Boshqa</option>
+      </select>
+      <input type="file" onChange={e => setFile(e.target.files[0])} accept=".pdf,.doc,.docx,.xls,.xlsx,.png,.jpg" required />
+      <button type="submit">Yuklash</button>
+    </form>
+  );
+};
+
+export default DocumentUpload;
+```
+
+### `src/components/SearchFilter.js` (qidiruv va filtirlash)
+```jsx
+import React, { useState, useEffect } from 'react';
+import axios from 'axios';
+
+const SearchFilter = ({ token }) => {
+  const [docs, setDocs] = useState([]);
+  const [filters, setFilters] = useState({ search: '', faculty: '', department: '', year: '', type: '' });
+
+  const fetchDocs = async () => {
+    const params = new URLSearchParams(filters);
+    const res = await axios.get(`/api/documents?${params}`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    setDocs(res.data.data);
+  };
+
+  useEffect(() => { fetchDocs(); }, [filters]);
+
+  return (
+    <div>
+      <div>
+        <input placeholder="Qidirish..." onChange={e => setFilters({...filters, search: e.target.value})} />
+        <select onChange={e => setFilters({...filters, faculty: e.target.value})}>
+          <option value="">Barcha fakultetlar</option>
+          <option value="Fizika">Fizika</option>
+          <option value="Matematika">Matematika</option>
+        </select>
+        {/* department, year, type xuddi shunday */}
+      </div>
+      <ul>
+        {docs.map(doc => (
+          <li key={doc._id}>
+            {doc.title} - {doc.faculty}
+            <a href={`/api/documents/${doc._id}/download`} target="_blank">Yuklab olish</a>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+};
+```
+
+---
+
+## 5. Tizim arxitekturasi (UML – qisqa tavsif)
+
+**Use Case Diagram**:
+- Rollar: Student (faqat ko‘rish va yuklab olish), Teacher (yaratish, versiyalash, o‘z hujjatlarini tahrirlash), Admin (barcha huquqlar, foydalanuvchilarni boshqarish).
+- Asosiy use case’lar: Login, Hujjat yuklash, Hujjatni qidirish, Hujjatni versiyalash, Hujjatni yuklab olish.
+
+**Class Diagram** (asosiy ob’ektlar):
+- `User` (id, name, email, password, role, faculty, department)
+- `Document` (id, title, description, faculty, department, year, type, tags, currentVersion, versions[], owner)
+- `Version` (filePath, originalName, mimeType, size, uploadedAt, uploadedBy)
+
+**Sequence Diagram** (hujjat yuklash):
+1. Teacher formani to‘ldiradi va faylni tanlaydi.
+2. Frontend `POST /api/documents` so‘rovini yuboradi (JWT token bilan).
+3. Backend autentifikatsiyadan o‘tkazadi va rollarni tekshiradi.
+4. Multer faylni `uploads/` papkasiga saqlaydi.
+5. Document modeli yaratiladi va `versions` massiviga birinchi versiya qo‘shiladi.
+6. MongoDB’ga saqlanadi va javob qaytariladi.
+
+---
+
+## 6. Backend texnologiyalari tavsiyasi
+
+| Komponent | Texnologiya |
+|-----------|-------------|
+| Backend framework | Node.js + Express.js |
+| Ma’lumotlar bazasi | MongoDB (NoSQL, hujjatlar versiyalash uchun mos) yoki PostgreSQL (agar ACID muhim bo‘lsa) |
+| ORM/ODM | Mongoose |
+| Autentifikatsiya | JWT + bcryptjs |
+| Fayl yuklash | Multer (diskda saqlash) yoki cloud (AWS S3, MinIO) |
+| REST API | Express Router |
+| Frontend | React + Axios + React Router |
+
+---
+
+## 7. Loyihaning afzalliklari
+
+- **Rollarga asoslangan kirish**: Talaba faqat o‘qish, o‘qituvchi yaratish/versiyalash, admin to‘liq boshqaruv.
+- **Versiyalash**: Har bir hujjat tarixi saqlanadi, istalgan versiyani yuklab olish mumkin.
+- **Keng format qo‘llab-quvvatlash**: PDF, Word, Excel, rasm.
+- **Tez qidiruv**: MongoDB `$regex` va indekslar orqali.
+- **Saralash**: Fakultet, kafedra, yil, tur bo‘yicha filtrlash.
+- **Xavfsizlik**: JWT token, parollar hash, fayl turi cheklovi.
+
+---
+
+## 8. Ishga tushirish uchun qo‘shimcha fayllar
+
+### `server.js`
+```javascript
+const express = require('express');
+const mongoose = require('mongoose');
+const dotenv = require('dotenv');
+const authRoutes = require('./routes/auth');
+const docRoutes = require('./routes/documents');
+
+dotenv.config();
+const app = express();
+
+app.use(express.json());
+app.use('/uploads', express.static('uploads'));
+
+app.use('/api/auth', authRoutes);
+app.use('/api/documents', docRoutes);
+
+mongoose.connect(process.env.MONGO_URI)
+  .then(() => app.listen(5000, () => console.log('Server 5000-portda ishga tushdi')));
+```
+
+### `.env`
+```
+MONGO_URI=mongodb://localhost:27017/uni_dms
+JWT_SECRET=super_secret_key_123
+```
+
+---
